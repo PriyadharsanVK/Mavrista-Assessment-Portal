@@ -14,8 +14,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 # Copy application files
-COPY server.py app.js styles.css index.html create_admin.py ./
+COPY server.py app.js styles.css index.html create_admin.py favicon.ico logo.png logo-128.png apple-touch-icon.png ./
 COPY runner ./runner
+COPY data ./data
 
 # Create persistent data directory
 RUN mkdir -p /app/data

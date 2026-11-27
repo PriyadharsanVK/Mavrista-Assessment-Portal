@@ -24,7 +24,12 @@ class ApiTest(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        pass
+        import shutil, gc
+        gc.collect()
+        try:
+            shutil.rmtree(_data, ignore_errors=True)
+        except Exception:
+            pass
 
     def request(self,method,path,session=None,payload=None):
         handler=object.__new__(server.Handler)

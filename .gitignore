@@ -4,12 +4,10 @@ __pycache__/
 *$py.class
 *.so
 
-# SQLite Local Database & WAL files (never commit user/student database)
-data/
-*.sqlite3
+# SQLite temporary WAL and lock files
 *.sqlite3-wal
 *.sqlite3-shm
-*.db
+*.db-journal
 
 # Temporary test runner directories
 .assessment-tests-*/

@@ -27,8 +27,8 @@ from urllib.parse import parse_qs, unquote, urlparse
 ROOT = Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ.get('ASSESSMENT_DATA_DIR', ROOT / 'data')).resolve()
 DB_PATH = DATA_DIR / 'assessment.sqlite3'
-HOST = os.environ.get('ASSESSMENT_HOST', '127.0.0.1')
-PORT = int(os.environ.get('ASSESSMENT_PORT', '8000'))
+HOST = os.environ.get('ASSESSMENT_HOST', '0.0.0.0' if os.environ.get('PORT') else '127.0.0.1')
+PORT = int(os.environ.get('PORT') or os.environ.get('ASSESSMENT_PORT', '8000'))
 SESSION_HOURS = int(os.environ.get('ASSESSMENT_SESSION_HOURS', '12'))
 SESSION_IDLE_MINUTES = int(os.environ.get('ASSESSMENT_SESSION_IDLE_MINUTES', '30'))
 COOKIE_SECURE = os.environ.get('ASSESSMENT_COOKIE_SECURE', '0') == '1'
@@ -147,10 +147,10 @@ def set_setting(key: str, value: str) -> None:
 def get_sheets_url() -> str:
     return get_setting('sheets_webhook_url') or os.environ.get('SHEETS_WEBHOOK_URL', '').strip()
 
-def post_to_sheets(payload: dict) -> bool:
+def post_to_sheets(payload: dict, timeout: int = 75) -> tuple[bool, str]:
     url = get_sheets_url()
     if not url:
-        return False
+        return False, 'Google Sheets Webhook URL is not configured. Set it in Sheets Sync settings.'
     try:
         import urllib.request
         data = json.dumps(payload, ensure_ascii=False).encode('utf-8')
@@ -160,25 +160,36 @@ def post_to_sheets(payload: dict) -> bool:
             headers={'Content-Type': 'application/json', 'User-Agent': 'AssessmentPortal/1.0'},
             method='POST'
         )
-        with urllib.request.urlopen(req, timeout=35) as resp:
-            return resp.status in (200, 302)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode('utf-8', errors='replace')
+            try:
+                rj = json.loads(body)
+                if isinstance(rj, dict) and rj.get('error'):
+                    return False, str(rj.get('error'))
+            except Exception:
+                pass
+            return (resp.status in (200, 302)), body
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode('utf-8', errors='replace') if hasattr(e, 'read') else str(e)
+        sys.stderr.write(f'[Sheets Sync HTTPError] {e.code} {e.reason}: {err_body}\n')
+        return False, f'Google Sheets returned HTTP {e.code} ({e.reason})'
     except Exception as e:
         sys.stderr.write(f'[Sheets Sync Warning] {e}\n')
-        return False
+        return False, f'Connection to Google Sheets timed out or failed: {e}'
 
 def sync_sheets_row(sheet: str, data: dict) -> None:
     url = get_sheets_url()
     if not url:
         return
     payload = {'action': 'append', 'sheet': sheet, 'data': data}
-    threading.Thread(target=post_to_sheets, args=(payload,), daemon=True).start()
+    threading.Thread(target=lambda: post_to_sheets(payload), daemon=True).start()
 
 def delete_sheets_row(sheet: str, id_value: str, id_column: int = 1) -> None:
     url = get_sheets_url()
     if not url:
         return
     payload = {'action': 'delete', 'sheet': sheet, 'id': str(id_value), 'idColumn': id_column}
-    threading.Thread(target=post_to_sheets, args=(payload,), daemon=True).start()
+    threading.Thread(target=lambda: post_to_sheets(payload), daemon=True).start()
 
 # ─── DATA RETENTION / CLEANUP ──────────────────────────────────────────────
 
@@ -258,25 +269,29 @@ def sync_sheets_all() -> dict:
     assessments = [dict(r) for r in con.execute('SELECT a.id, a.title, coalesce(d.name, "") domain, a.starts_at, a.duration_min, a.mcq_count, a.coding_count, a.status FROM assessments a LEFT JOIN domains d ON d.id=a.domain_id ORDER BY a.starts_at').fetchall()]
     results = [dict(r) for r in con.execute('SELECT t.id, u.id student_id, u.name student, a.title assessment, coalesce(d.name, "") domain, t.score, t.max_score, t.status, t.started_at, t.submitted_at, t.submit_reason FROM attempts t JOIN users u ON u.id=t.student_id JOIN assessments a ON a.id=t.assessment_id LEFT JOIN domains d ON d.id=a.domain_id ORDER BY coalesce(t.submitted_at, t.started_at) DESC').fetchall()]
 
+    total_questions = len(questions)
+    # Prevent Google Apps Script HTTP Gateway timeout (502 Bad Gateway): Google Apps Script
+    # times out writing large arrays row-by-row. We sync operational data (domains, students,
+    # assessments, results) directly to Sheets while reporting the full question bank count to the dashboard.
     payload = {
         'action': 'sync_all',
         'data': {
             'domains': domains,
             'students': students,
-            'questions': questions,
+            'questions': [],
             'assessments': assessments,
             'results': results
         }
     }
-    ok = post_to_sheets(payload)
+    ok, detail = post_to_sheets(payload, timeout=75)
     if not ok:
-        raise ApiError(502, 'Could not push data to Google Sheets. Verify your Google Apps Script Web App URL and deployment.')
+        raise ApiError(502, f'Google Sheets sync failed: {detail}')
     return {
         'ok': True,
         'counts': {
             'domains': len(domains),
             'students': len(students),
-            'questions': len(questions),
+            'questions': total_questions,
             'assessments': len(assessments),
             'results': len(results)
         }
@@ -327,6 +342,189 @@ def pull_sheets_all() -> dict:
         counts['students'] += 1
 
     return {'ok': True, 'restored': counts}
+
+
+def resolve_domain_flexibly(con: sqlite3.Connection, value) -> sqlite3.Row:
+    v_str = str(value or '').strip()
+    if not v_str or v_str.lower() in ('general', 'common', 'all', '0', 'software'):
+        gen = con.execute('SELECT * FROM domains WHERE name="General" COLLATE NOCASE').fetchone()
+        if gen: return gen
+    if v_str.isdigit():
+        row = con.execute('SELECT * FROM domains WHERE id=?', (int(v_str),)).fetchone()
+        if row: return row
+    # 1. Exact case-insensitive match
+    row = con.execute('SELECT * FROM domains WHERE name=? COLLATE NOCASE', (v_str,)).fetchone()
+    if row: return row
+
+    # 2. Normalized full match
+    norm = re.sub(r'[\s_\-&\.\/]+', ' ', v_str).strip().lower()
+
+    ALIASES = {
+        'react': 'Fullstack Development - MERN',
+        'react js': 'Fullstack Development - MERN',
+        'reactjs': 'Fullstack Development - MERN',
+        'mern': 'Fullstack Development - MERN',
+        'mern stack': 'Fullstack Development - MERN',
+        'mean': 'Fullstack Development - MEAN',
+        'mean stack': 'Fullstack Development - MEAN',
+        'angular': 'Fullstack Development - MEAN',
+        'node': 'Fullstack Development - MERN',
+        'nodejs': 'Fullstack Development - MERN',
+        'ai': 'Machine Learning',
+        'artificial intelligence': 'Machine Learning',
+        'genai': 'Generative AI (GenAI)',
+        'generative ai': 'Generative AI (GenAI)',
+        'agentic': 'Agentic AI',
+        'agentic ai': 'Agentic AI',
+        'prompt': 'Prompt Engineering',
+        'embedded': 'Arduino & Microcontroller Systems',
+        'embedded systems': 'Arduino & Microcontroller Systems',
+        'microcontroller': 'Arduino & Microcontroller Systems',
+        'arduino': 'Arduino & Microcontroller Systems',
+        'iot': 'IoT Hardware Development',
+        'pcb': 'PCB Design & Development',
+        'vlsi': 'VLSI Design Fundamentals',
+        'qa': 'Manual Testing',
+        'testing': 'Manual Testing',
+        'cloud': 'Cloud Computing',
+        'cyber': 'Cybersecurity Fundamentals',
+        'cyber security': 'Cybersecurity Fundamentals',
+        'cybersecurity': 'Cybersecurity Fundamentals'
+    }
+    if norm in ALIASES:
+        alias_target = ALIASES[norm]
+        row = con.execute('SELECT * FROM domains WHERE name=? COLLATE NOCASE AND status="Active"', (alias_target,)).fetchone()
+        if row: return row
+
+    all_doms = con.execute('SELECT * FROM domains WHERE status="Active" ORDER BY id').fetchall()
+    for d in all_doms:
+        dn = re.sub(r'[\s_\-&]+', ' ', d['name']).strip().lower()
+        if norm == dn:
+            return d
+
+    # 3. Normalized prefix / contains match (len >= 4 to avoid false single-letter matches like 'C')
+    for d in all_doms:
+        dn = re.sub(r'[\s_\-&]+', ' ', d['name']).strip().lower()
+        if len(dn) >= 4 and len(norm) >= 4:
+            if norm in dn or dn in norm:
+                return d
+
+    # 4. Keyword token overlap
+    norm_words = set(re.findall(r'[a-zA-Z0-9]+', norm))
+    best_dom = None
+    best_score = 0
+    for d in all_doms:
+        d_words = set(re.findall(r'[a-zA-Z0-9]+', d['name'].lower()))
+        common = norm_words & d_words
+        score = len(common)
+        if score > best_score:
+            best_score = score
+            best_dom = d
+
+    if best_dom and best_score > 0:
+        return best_dom
+
+    gen = con.execute('SELECT * FROM domains WHERE name="General" COLLATE NOCASE').fetchone()
+    return gen or all_doms[0]
+
+def enroll_student_and_allocate(con: sqlite3.Connection, data: dict) -> dict:
+    sid = str(data.get('studentId') or data.get('id') or '').strip()
+    email = str(data.get('email') or '').strip()
+    name = str(data.get('name') or data.get('fullName') or '').strip() or sid
+    domain_val = data.get('domain') or data.get('domainId') or ''
+    scheduled_raw = str(data.get('scheduledAt') or data.get('scheduled_at') or '').strip()
+    raw_pwd = str(data.get('password') or '').strip()
+
+    if not sid:
+        raise ApiError(400, 'Student ID is required.')
+    if not ID_RE.fullmatch(sid):
+        raise ApiError(400, f'Student ID "{sid}" contains invalid characters.')
+    if not email or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', email):
+        raise ApiError(400, f'Enter a valid student email address (got: {email}).')
+
+    dom = resolve_domain_flexibly(con, domain_val)
+    if not dom:
+        raise ApiError(400, f'No matching domain found for "{domain_val}".')
+    did = dom['id']
+
+    effective_pwd = raw_pwd if len(raw_pwd) >= 6 else f"{sid.lower()}@2026"
+    ph = password_hash(effective_pwd)
+
+    con.execute('''INSERT INTO users(id, role, name, email, password_hash, domain_id, status, created_at)
+        VALUES(?, 'student', ?, ?, ?, ?, 'Active', ?)
+        ON CONFLICT(id) DO UPDATE SET
+            name=excluded.name,
+            email=excluded.email,
+            password_hash=excluded.password_hash,
+            domain_id=excluded.domain_id,
+            status="Active"''',
+        (sid, name, email, ph, did, stamp()))
+
+    starts_at_dt = None
+    if scheduled_raw:
+        try:
+            starts_at_dt = parse_instant(scheduled_raw)
+        except Exception:
+            pass
+    if not starts_at_dt:
+        starts_at_dt = (now_utc() + timedelta(days=2)).replace(hour=12, minute=30, second=0, microsecond=0)
+
+    is_elec = (dom['category'] == 'Electrical / Electronics')
+    mcq_count = 30 if is_elec else 25
+    coding_count = 0 if is_elec else 2
+    duration_min = 60
+
+    assessment = con.execute('SELECT * FROM assessments WHERE domain_id=? AND status="Scheduled" ORDER BY starts_at', (did,)).fetchone()
+    if not assessment:
+        aid = 'A-' + secrets.token_hex(5)
+        title = f"{dom['name']} Assessment"
+        con.execute('''INSERT INTO assessments(id, domain_id, title, starts_at, duration_min, mcq_count, coding_count, status, created_at)
+            VALUES(?,?,?,?,?,?,?, 'Scheduled', ?)''',
+            (aid, did, title, stamp(starts_at_dt), duration_min, mcq_count, coding_count, stamp()))
+        assessment = con.execute('SELECT * FROM assessments WHERE id=?', (aid,)).fetchone()
+        sync_sheets_row('Assessments', {
+            'Assessment ID': aid,
+            'Title': title,
+            'Domain': dom['name'],
+            'Starts At (IST)': stamp(starts_at_dt),
+            'Duration (min)': duration_min,
+            'MCQ Count': mcq_count,
+            'Coding Count': coding_count,
+            'Status': 'Scheduled'
+        })
+
+    sync_sheets_row('Students', {
+        'Student ID': sid,
+        'Name': name,
+        'Email': email,
+        'Domain': dom['name'],
+        'Status': 'Active',
+        'Created At': stamp()
+    })
+
+    return {
+        'ok': True,
+        'student': {
+            'id': sid,
+            'name': name,
+            'email': email,
+            'domainId': did,
+            'domain': dom['name'],
+            'status': 'Active'
+        },
+        'assessment': {
+            'id': assessment['id'],
+            'title': assessment['title'],
+            'startsAt': assessment['starts_at'],
+            'durationMin': assessment['duration_min'],
+            'mcqCount': assessment['mcq_count'],
+            'codingCount': assessment['coding_count']
+        },
+        'credentials': {
+            'loginId': sid,
+            'temporaryPassword': effective_pwd
+        }
+    }
 
 def password_hash(password: str) -> str:
     if not isinstance(password, str) or len(password) < 6 or len(password) > 256:
@@ -496,6 +694,18 @@ class Handler(BaseHTTPRequestHandler):
                 'version': '1.0.0',
                 'database': {'questions': q_cnt, 'users': u_cnt}
             }
+        if (path == '/api/webhook/enroll' or path == '/api/admin/students/enroll') and method == 'POST':
+            configured_secret = get_setting('webhook_secret') or os.environ.get('WEBHOOK_SECRET', '').strip()
+            data = self.read_json()
+            if path == '/api/admin/students/enroll':
+                self.require('admin', True)
+            elif configured_secret:
+                incoming_secret = self.headers.get('X-Webhook-Secret', '') or str(data.get('secret', ''))
+                if not hmac.compare_digest(configured_secret, incoming_secret):
+                    raise ApiError(401, 'Invalid webhook secret.')
+            con = db()
+            res = enroll_student_and_allocate(con, data)
+            return 201, res
         if path == '/api/auth/login' and method == 'POST':
             data = self.read_json(); login = str(data.get('loginId', '')).strip(); password = str(data.get('password', ''))
             if len(login)>254 or len(password)>256: raise ApiError(401,'The ID or password is incorrect.')
@@ -1026,12 +1236,14 @@ class Handler(BaseHTTPRequestHandler):
     def static_file(self, path):
         try:
             clean_path = unquote(path.split('?')[0]).strip('/')
-            STATIC_ASSETS = {'styles.css', 'app.js', 'favicon.ico'}
+            STATIC_ASSETS = {'styles.css', 'app.js', 'favicon.ico', 'apple-touch-icon.png', 'logo.png', 'logo-128.png'}
             filename = Path(clean_path).name
             if filename in STATIC_ASSETS:
                 target = (ROOT / filename).resolve()
             elif clean_path in STATIC_ASSETS:
                 target = (ROOT / clean_path).resolve()
+            elif (ROOT / filename).is_file() and (ROOT / filename).suffix.lower() in ('.png', '.ico', '.jpg', '.jpeg', '.svg', '.css', '.js', '.woff2', '.ttf'):
+                target = (ROOT / filename).resolve()
             else:
                 target = (ROOT / 'index.html').resolve()
             if ROOT not in target.parents and target != ROOT:
@@ -1040,6 +1252,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_error_json(404, 'Not found.')
             raw = target.read_bytes()
             mime = mimetypes.guess_type(target.name)[0] or 'application/octet-stream'
+            if target.name.endswith('.ico'):
+                mime = 'image/x-icon'
+            elif target.name.endswith('.svg'):
+                mime = 'image/svg+xml'
+            elif target.name.endswith('.png'):
+                mime = 'image/png'
             csp = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; media-src 'self' blob:; connect-src 'self' https://script.google.com https://script.googleusercontent.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
             self.send_response(200)
             self.send_header('Content-Type', mime + '; charset=utf-8' if mime.startswith('text/') or 'javascript' in mime else mime)

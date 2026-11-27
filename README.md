@@ -165,31 +165,53 @@ To connect an existing Task Submission Google Sheet **without breaking any exist
 ```javascript
 /**
  * MAVRISTA TECHNOLOGIES — ASSESSMENT PORTAL
- * AssessmentEnrollment.gs — Automated Student & Assessment Provisioning
- *
- * RULES:
- * - 8 Electronics Domains: 30 MCQs, 0 Coding (60 minutes).
- * - All Other Domains: 25 MCQs, 2 Coding challenges (60 minutes).
- * - Schedule: Registration Date + 2 Days @ 18:00:00 (6:00 PM IST).
- * - Anti-Duplicate: Never re-emails or duplicates an already scheduled student.
+ * AssessmentEnrollment.gs — All-in-One Google Apps Script Solution
+ * 
+ * CAPABILITIES:
+ * 1. AUTOMATED ENROLLMENT (onFormSubmit):
+ *    - Auto-provisions candidates on the live Assessment Portal via Webhook
+ *    - 8 Electronics Domains: 30 MCQs, 0 Coding (60 minutes)
+ *    - Software Domains: 25 MCQs, 2 Coding challenges (60 minutes)
+ *    - Schedule: Registration Date + 2 Days @ 18:00:00 (6:00 PM IST)
+ *    - Dispatches branded credentials email with Portal Link & login details
+ *    - Anti-Duplicate: skips rows already processed
+ * 
+ * 2. TWO-WAY GOOGLE SHEETS LIVE SYNC (Web App doPost / doGet):
+ *    - Receives live row updates from Portal (Students, Assessments, Questions, Results)
+ *    - Supports "Save & Sync All" batch sync and "Pull from Sheets"
+ * 
+ * 3. CUSTOM SPREADSHEET UI MENU (onOpen):
+ *    - Adds an "Assessment Portal" menu in the Sheets toolbar
+ *    - Allows one-click bulk enrollment & portal connection testing
  */
 
 var ASSESSMENT_CONFIG = {
-  PORTAL_URL: "https://assessment.mavrista.com", // Replace with your portal URL
-  PORTAL_API_URL: "", // Optional webhook endpoint
+  // Set PORTAL_URL to your deployed application domain, e.g. "https://assessment.mavrista.com" or "http://your-server-ip:8000"
+  PORTAL_URL: "https://assessment.mavrista.com",
+  
+  // Optional explicit webhook URL. Defaults to PORTAL_URL + "/api/webhook/enroll" if left blank
+  PORTAL_API_URL: "",
+  
+  // Optional webhook secret token. Leave empty if WEBHOOK_SECRET is not configured on the portal server
+  WEBHOOK_SECRET: "",
+  
   BANNER_URL: "https://www.mavrista.com/images/email-banner.png",
   COMPANY_NAME: "Mavrista Technologies",
-  SUPPORT_EMAIL: "support@mavrista.com",
+  SUPPORT_EMAIL: "mavristatechnologies@gmail.com",
   TIME_ZONE: "Asia/Kolkata",
   
+  // Tracking column headers in the Google Sheet
   STATUS_HEADER: "Assessment Status",
   SCHEDULED_TIME_HEADER: "Assessment Scheduled For",
   EMAIL_SENT_HEADER: "Assessment Credentials Sent At"
 };
 
+// 8 Official Electronics Domains
 var ELECTRONICS_DOMAINS = [
   "arduino & microcontroller",
   "arduino_&_microcontroller",
+  "arduino",
+  "microcontroller",
   "digital electronics",
   "digital_electronics",
   "electronic product design",
@@ -198,14 +220,36 @@ var ELECTRONICS_DOMAINS = [
   "electronics_circuit",
   "electronics quality",
   "electronics_quality",
+  "six sigma",
   "iot hardware development",
   "iot_hardware_development",
+  "iot hardware",
   "pcb design development",
   "pcb_design_development",
+  "pcb design",
+  "pcb",
   "vlsi design",
-  "vlsi_design"
+  "vlsi_design",
+  "vlsi"
 ];
 
+// ─────────────────────────────────────────────────────────────────────────────
+// 1. SPREADSHEET CUSTOM MENU & TRIGGERS
+// ─────────────────────────────────────────────────────────────────────────────
+
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu("🎯 Assessment Portal")
+    .addItem("🚀 Enroll All Pending Submissions", "enrollPendingAssessmentsManually")
+    .addItem("🔗 Test Portal Webhook Connection", "testPortalConnection")
+    .addToUi();
+}
+
+/**
+ * Main form submission handler.
+ * Attach this function to an "On form submit" trigger in Apps Script:
+ * Triggers > Add Trigger > handleAssessmentEnrollment > From spreadsheet > On form submit.
+ */
 function handleAssessmentEnrollment(e) {
   var lock = LockService.getScriptLock();
   try {
@@ -225,7 +269,7 @@ function handleAssessmentEnrollment(e) {
       return String(h || "").trim();
     });
 
-    var currentStatus = String(getCellValueByHeader_(sheet, headers, rowNumber, ASSESSMENT_CONFIG.STATUS_HEADER) || "").trim();
+    var currentStatus = String(getCellValueByHeaderAliases_(sheet, headers, rowNumber, [ASSESSMENT_CONFIG.STATUS_HEADER]) || "").trim();
     if (currentStatus.indexOf("SCHEDULED") !== -1 || currentStatus.indexOf("NOT_REQUESTED") !== -1) {
       console.log("Row " + rowNumber + " already has Assessment Status: " + currentStatus + ". Skipping.");
       return;
@@ -233,17 +277,27 @@ function handleAssessmentEnrollment(e) {
 
     var rowValues = sheet.getRange(rowNumber, 1, 1, sheet.getLastColumn()).getValues()[0];
 
+    // Check Package Selection:
+    // Support "Select your package", "Package", "Choose Package", "Internship Package"
+    var packageHeadersFound = false;
     var packageValues = [];
     headers.forEach(function(h, idx) {
-      if (h.toLowerCase().indexOf("select your package") !== -1) {
+      var hLower = h.toLowerCase();
+      if (hLower.indexOf("package") !== -1 || hLower.indexOf("plan") !== -1) {
+        packageHeadersFound = true;
         var val = String(rowValues[idx] || "").trim();
         if (val) packageValues.push(val);
       }
     });
 
-    var requestedAssessment = packageValues.some(function(pkg) {
-      return pkg.toLowerCase().indexOf("assessment") !== -1;
-    });
+    // If package headers exist, verify that the candidate selected an Assessment package
+    // If no package column exists at all, assume this entire sheet is for assessment candidates
+    var requestedAssessment = true;
+    if (packageHeadersFound && packageValues.length > 0) {
+      requestedAssessment = packageValues.some(function(pkg) {
+        return pkg.toLowerCase().indexOf("assessment") !== -1 || pkg.toLowerCase().indexOf("exam") !== -1;
+      });
+    }
 
     if (!requestedAssessment) {
       setCellValueByHeader_(sheet, headers, rowNumber, ASSESSMENT_CONFIG.STATUS_HEADER, "NOT_REQUESTED");
@@ -251,42 +305,96 @@ function handleAssessmentEnrollment(e) {
       return;
     }
 
-    var firstName = getCellValueByHeader_(sheet, headers, rowNumber, "First Name");
-    var lastName = getCellValueByHeader_(sheet, headers, rowNumber, "Last Name");
-    var fullName = (firstName + " " + lastName).trim() || "Student";
-    
-    var email = getCellValueByHeader_(sheet, headers, rowNumber, "Registered Mail ID") ||
-                getCellValueByHeader_(sheet, headers, rowNumber, "Email Address");
-    
-    var studentId = getCellValueByHeader_(sheet, headers, rowNumber, "Registration/Application ID") ||
-                    ("ST-" + new Date().getTime());
-    
-    var domain = getCellValueByHeader_(sheet, headers, rowNumber, "Internship Domain") || "General";
-    
-    var rawTimestamp = getCellValueByHeader_(sheet, headers, rowNumber, "Timestamp");
+    // Candidate Name (supports "First Name" + "Last Name", or "Full Name", "Name", "Candidate Name")
+    var firstName = getCellValueByHeaderAliases_(sheet, headers, rowNumber, ["First Name", "First name"]);
+    var lastName = getCellValueByHeaderAliases_(sheet, headers, rowNumber, ["Last Name", "Last name", "Surname"]);
+    var fullName = (firstName + " " + lastName).trim();
+    if (!fullName) {
+      fullName = getCellValueByHeaderAliases_(sheet, headers, rowNumber, [
+        "Full Name", "Full name", "Name", "Student Name", "Candidate Name"
+      ]);
+    }
+    if (!fullName) fullName = "Student";
+
+    // Candidate Email
+    var email = getCellValueByHeaderAliases_(sheet, headers, rowNumber, [
+      "Registered Mail ID", "Registered Email ID", "Email Address", "Email", "Email ID", "Mail ID"
+    ]);
+
+    // Student ID / Registration ID
+    var studentId = getCellValueByHeaderAliases_(sheet, headers, rowNumber, [
+      "Registration/Application ID", "Registration ID", "Application ID", "Student ID", "Candidate ID", "Roll Number"
+    ]);
+    if (!studentId) {
+      studentId = "ST-" + new Date().getTime();
+    }
+
+    // Internship Domain
+    var domain = getCellValueByHeaderAliases_(sheet, headers, rowNumber, [
+      "Internship Domain", "Domain", "Select Domain", "Technology Domain", "Course / Domain"
+    ]) || "General";
+
+    // Submission Timestamp
+    var rawTimestamp = getCellValueByHeaderAliases_(sheet, headers, rowNumber, ["Timestamp", "Submission Date", "Date"]);
     var baseDate = rawTimestamp ? new Date(rawTimestamp) : new Date();
     if (isNaN(baseDate.getTime())) baseDate = new Date();
 
     if (!email) {
       setCellValueByHeader_(sheet, headers, rowNumber, ASSESSMENT_CONFIG.STATUS_HEADER, "ERROR_MISSING_EMAIL");
+      SpreadsheetApp.flush();
       return;
     }
 
+    // Calculate assessment schedule: Registration Date + 2 Days at 18:00 IST
     var scheduledDate = new Date(baseDate.getTime());
     scheduledDate.setDate(scheduledDate.getDate() + 2);
     scheduledDate.setHours(18, 0, 0, 0);
 
     var formattedDate = Utilities.formatDate(scheduledDate, ASSESSMENT_CONFIG.TIME_ZONE, "EEEE, dd MMMM yyyy 'at' hh:mm a 'IST'");
 
+    var initialPassword = studentId + "@2026";
+
+    // 1. Provision student and allocate domain assessment on the live Assessment Portal
+    var provisionResult = provisionPortalStudent_({
+      studentId: studentId,
+      fullName: fullName,
+      email: email,
+      domain: domain,
+      scheduledAt: scheduledDate.toISOString(),
+      password: initialPassword
+    });
+
+    if (!provisionResult.ok) {
+      console.error("Portal provisioning failed for " + studentId + ": " + provisionResult.error);
+      setCellValueByHeader_(sheet, headers, rowNumber, ASSESSMENT_CONFIG.STATUS_HEADER, "ERROR_PORTAL (" + provisionResult.error + ")");
+      SpreadsheetApp.flush();
+      return;
+    }
+
+    // Extract authoritative portal allocation details if available
     var isElectronics = isElectronicsDomain_(domain);
     var mcqCount = isElectronics ? 30 : 25;
     var codingCount = isElectronics ? 0 : 2;
-    var testStructure = isElectronics 
-      ? "30 Multiple Choice Questions (Theory / Analysis)" 
-      : "25 Multiple Choice Questions + 2 Coding Challenges";
+    var duration = "60 Minutes";
 
-    var initialPassword = studentId + "@2026";
+    if (provisionResult.data && provisionResult.data.assessment) {
+      var asmt = provisionResult.data.assessment;
+      mcqCount = asmt.mcqCount != null ? asmt.mcqCount : mcqCount;
+      codingCount = asmt.codingCount != null ? asmt.codingCount : codingCount;
+      duration = asmt.durationMin ? asmt.durationMin + " Minutes" : duration;
+    }
+    if (provisionResult.data && provisionResult.data.student && provisionResult.data.student.domain) {
+      domain = provisionResult.data.student.domain;
+    }
+    if (provisionResult.data && provisionResult.data.credentials && provisionResult.data.credentials.temporaryPassword) {
+      initialPassword = provisionResult.data.credentials.temporaryPassword;
+    }
 
+    var testStructure = codingCount > 0
+      ? mcqCount + " Multiple Choice Questions + " + codingCount + " Coding Challenges"
+      : mcqCount + " Multiple Choice Questions (Theory / Analysis)";
+
+    // 2. Dispatch scheduled assessment confirmation email with portal login credentials
     sendAssessmentScheduleEmail_({
       email: email,
       fullName: fullName,
@@ -294,17 +402,18 @@ function handleAssessmentEnrollment(e) {
       password: initialPassword,
       domain: domain,
       formattedDate: formattedDate,
-      duration: "60 Minutes",
+      duration: duration,
       testStructure: testStructure,
       portalUrl: ASSESSMENT_CONFIG.PORTAL_URL
     });
 
+    // 3. Update tracking columns in the Google Sheet
     setCellValueByHeader_(sheet, headers, rowNumber, ASSESSMENT_CONFIG.STATUS_HEADER, "SCHEDULED (" + studentId + ")");
     setCellValueByHeader_(sheet, headers, rowNumber, ASSESSMENT_CONFIG.SCHEDULED_TIME_HEADER, formattedDate);
     setCellValueByHeader_(sheet, headers, rowNumber, ASSESSMENT_CONFIG.EMAIL_SENT_HEADER, new Date());
     SpreadsheetApp.flush();
 
-    console.log("Successfully scheduled assessment for: " + studentId + " (" + email + ")");
+    console.log("Successfully enrolled student and scheduled assessment for: " + studentId + " (" + email + ")");
 
   } catch (err) {
     console.error("handleAssessmentEnrollment error: " + err.message);
@@ -313,6 +422,63 @@ function handleAssessmentEnrollment(e) {
   }
 }
 
+/**
+ * Calls the Assessment Portal webhook to automatically register the student
+ * and allocate their domain assessment.
+ */
+function provisionPortalStudent_(data) {
+  var webhookBase = ASSESSMENT_CONFIG.PORTAL_API_URL || ASSESSMENT_CONFIG.PORTAL_URL;
+  if (!webhookBase) {
+    console.warn("PORTAL_URL or PORTAL_API_URL is not set. Skipping portal webhook call.");
+    return { ok: true, skipped: true };
+  }
+
+  var webhookUrl = webhookBase.replace(/\/+$/, "") + "/api/webhook/enroll";
+  var payload = {
+    studentId: data.studentId,
+    fullName: data.fullName,
+    email: data.email,
+    domain: data.domain,
+    scheduledAt: data.scheduledAt,
+    password: data.password,
+    secret: ASSESSMENT_CONFIG.WEBHOOK_SECRET || ""
+  };
+
+  var options = {
+    method: "post",
+    contentType: "application/json",
+    payload: JSON.stringify(payload),
+    muteHttpExceptions: true,
+    headers: {}
+  };
+
+  if (ASSESSMENT_CONFIG.WEBHOOK_SECRET) {
+    options.headers["X-Webhook-Secret"] = ASSESSMENT_CONFIG.WEBHOOK_SECRET;
+  }
+
+  try {
+    var response = UrlFetchApp.fetch(webhookUrl, options);
+    var code = response.getResponseCode();
+    var content = response.getContentText();
+    var json = {};
+    try {
+      json = JSON.parse(content);
+    } catch (_) {}
+
+    if (code >= 200 && code < 300 && json.ok) {
+      return { ok: true, data: json };
+    } else {
+      var errDetail = (json && json.error) ? json.error : ("HTTP " + code + " " + content);
+      return { ok: false, error: errDetail };
+    }
+  } catch (fetchErr) {
+    return { ok: false, error: fetchErr.message };
+  }
+}
+
+/**
+ * Dispatches the branded HTML assessment confirmation email.
+ */
 function sendAssessmentScheduleEmail_(data) {
   var safeName = escapeHtml_(data.fullName);
   var safeId = escapeHtml_(data.studentId);
@@ -403,14 +569,17 @@ function sendAssessmentScheduleEmail_(data) {
   });
 }
 
+/**
+ * Checks if a domain belongs to the Electronics category.
+ */
 function isElectronicsDomain_(domainName) {
   var normalized = String(domainName || "")
     .trim()
     .toLowerCase()
-    .replace(/\s+/g, "_");
+    .replace(/[^a-z0-9]+/g, "_");
 
   return ELECTRONICS_DOMAINS.some(function(item) {
-    var check = item.toLowerCase().replace(/\s+/g, "_");
+    var check = item.toLowerCase().replace(/[^a-z0-9]+/g, "_");
     return normalized.indexOf(check) !== -1 || check.indexOf(normalized) !== -1;
   });
 }
@@ -434,21 +603,44 @@ function ensureAssessmentTrackingColumns_(sheet) {
   });
 }
 
-function getCellValueByHeader_(sheet, headers, rowNumber, headerName) {
-  var index = headers.indexOf(headerName);
-  if (index === -1) return "";
-  return sheet.getRange(rowNumber, index + 1).getValue();
+function getCellValueByHeaderAliases_(sheet, headers, rowNumber, aliasList) {
+  for (var i = 0; i < aliasList.length; i++) {
+    var target = String(aliasList[i] || "").trim().toLowerCase();
+    for (var j = 0; j < headers.length; j++) {
+      if (String(headers[j] || "").trim().toLowerCase() === target) {
+        var val = sheet.getRange(rowNumber, j + 1).getValue();
+        if (val !== undefined && val !== null && String(val).trim() !== "") {
+          return String(val).trim();
+        }
+      }
+    }
+  }
+  return "";
 }
 
 function setCellValueByHeader_(sheet, headers, rowNumber, headerName, value) {
-  var index = headers.indexOf(headerName);
+  var index = -1;
+  var target = String(headerName || "").trim().toLowerCase();
+  for (var j = 0; j < headers.length; j++) {
+    if (String(headers[j] || "").trim().toLowerCase() === target) {
+      index = j;
+      break;
+    }
+  }
+
   if (index === -1) {
     ensureAssessmentTrackingColumns_(sheet);
     headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0].map(function(h) {
       return String(h || "").trim();
     });
-    index = headers.indexOf(headerName);
+    for (var k = 0; k < headers.length; k++) {
+      if (String(headers[k] || "").trim().toLowerCase() === target) {
+        index = k;
+        break;
+      }
+    }
   }
+
   if (index !== -1) {
     sheet.getRange(rowNumber, index + 1).setValue(value);
   }
@@ -463,25 +655,204 @@ function escapeHtml_(text) {
     .replace(/'/g, "&#039;");
 }
 
+/**
+ * Manually scans all rows and enrolls pending candidates.
+ */
 function enrollPendingAssessmentsManually() {
   var sheet = SpreadsheetApp.getActiveSheet();
   var lastRow = sheet.getLastRow();
   if (lastRow < 2) {
-    Logger.log("No data rows found.");
+    SpreadsheetApp.getUi().alert("No submission rows found in active sheet.");
     return;
   }
 
   ensureAssessmentTrackingColumns_(sheet);
-  Logger.log("Scanning " + (lastRow - 1) + " rows for pending assessment requests...");
+  var processed = 0;
 
   for (var r = 2; r <= lastRow; r++) {
     handleAssessmentEnrollment({
       range: sheet.getRange(r, 1)
     });
+    processed++;
   }
 
-  Logger.log("Manual scan complete.");
+  SpreadsheetApp.getUi().alert("Scanned " + processed + " rows for pending assessment requests.");
 }
+
+/**
+ * Tests connection to the Assessment Portal webhook.
+ */
+function testPortalConnection() {
+  var url = (ASSESSMENT_CONFIG.PORTAL_API_URL || ASSESSMENT_CONFIG.PORTAL_URL || "").replace(/\/+$/, "") + "/api/health";
+  try {
+    var resp = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+    var status = resp.getResponseCode();
+    var content = resp.getContentText();
+    SpreadsheetApp.getUi().alert("Portal Ping Result:\nHTTP " + status + "\n" + content);
+  } catch (err) {
+    SpreadsheetApp.getUi().alert("Failed to reach Assessment Portal:\n" + err.message);
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 2. TWO-WAY GOOGLE SHEETS LIVE SYNC (Web App Endpoint: doPost / doGet)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Handles incoming POST requests from the Assessment Portal (sync_all, append, delete).
+ */
+function doPost(e) {
+  try {
+    var contents = e && e.postData && e.postData.contents ? e.postData.contents : "{}";
+    var payload = JSON.parse(contents);
+    var action = payload.action;
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+
+    if (action === "append") {
+      var sheetName = payload.sheet || "Data";
+      var sheet = getOrCreateSheet_(ss, sheetName);
+      appendRowData_(sheet, payload.data || {});
+      return jsonResponse_({ ok: true });
+    }
+
+    if (action === "delete") {
+      var delSheet = ss.getSheetByName(payload.sheet);
+      if (delSheet && payload.id) {
+        deleteRowById_(delSheet, String(payload.id), payload.idColumn || 1);
+      }
+      return jsonResponse_({ ok: true });
+    }
+
+    if (action === "sync_all") {
+      syncMasterData_(ss, payload.data || {});
+      return jsonResponse_({ ok: true });
+    }
+
+    return jsonResponse_({ error: "Unknown action: " + action });
+  } catch (err) {
+    return jsonResponse_({ error: err.toString() });
+  }
+}
+
+/**
+ * Handles incoming GET requests from the Assessment Portal (pull_all, read_all).
+ */
+function doGet(e) {
+  try {
+    var action = e && e.parameter ? e.parameter.action : "ping";
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+
+    if (action === "read_all") {
+      return jsonResponse_(readAllMasterData_(ss));
+    }
+
+    return jsonResponse_({ ok: true, status: "healthy", timestamp: new Date().toISOString() });
+  } catch (err) {
+    return jsonResponse_({ error: err.toString() });
+  }
+}
+
+function jsonResponse_(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function getOrCreateSheet_(ss, name) {
+  var sheet = ss.getSheetByName(name);
+  return sheet ? sheet : ss.insertSheet(name);
+}
+
+function appendRowData_(sheet, data) {
+  if (!data || typeof data !== "object") return;
+  var keys = Object.keys(data);
+  if (keys.length === 0) return;
+
+  var lastCol = sheet.getLastColumn();
+  var headers = [];
+  if (lastCol > 0) {
+    headers = sheet.getRange(1, 1, 1, lastCol).getValues()[0].map(function(h) { return String(h || ""); });
+  }
+
+  // Ensure all keys exist as headers
+  keys.forEach(function(k) {
+    if (headers.indexOf(k) === -1) {
+      sheet.getRange(1, sheet.getLastColumn() + 1).setValue(k);
+      headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0].map(function(h) { return String(h || ""); });
+    }
+  });
+
+  var row = headers.map(function(h) {
+    var val = data[h];
+    return val !== undefined && val !== null ? val : "";
+  });
+
+  sheet.appendRow(row);
+}
+
+function deleteRowById_(sheet, idValue, idColumnIndex) {
+  var lastRow = sheet.getLastRow();
+  if (lastRow < 2) return;
+  var colValues = sheet.getRange(2, idColumnIndex, lastRow - 1, 1).getValues();
+  for (var i = colValues.length - 1; i >= 0; i--) {
+    if (String(colValues[i][0]).trim() === idValue.trim()) {
+      sheet.deleteRow(i + 2);
+      break;
+    }
+  }
+}
+
+function syncMasterData_(ss, data) {
+  var tables = ["Domains", "Students", "Assessments", "Results"];
+  tables.forEach(function(table) {
+    var key = table.toLowerCase();
+    var rows = data[key] || [];
+    if (!rows || rows.length === 0) return;
+
+    var sheet = getOrCreateSheet_(ss, table);
+    sheet.clearContents();
+
+    var headers = Object.keys(rows[0]);
+    var matrix = [headers];
+
+    rows.forEach(function(r) {
+      matrix.push(headers.map(function(h) {
+        var v = r[h];
+        return v !== undefined && v !== null ? v : "";
+      }));
+    });
+
+    sheet.getRange(1, 1, matrix.length, headers.length).setValues(matrix);
+  });
+}
+
+function readAllMasterData_(ss) {
+  return {
+    ok: true,
+    domains: readSheetObjects_(ss.getSheetByName("Domains")),
+    students: readSheetObjects_(ss.getSheetByName("Students"))
+  };
+}
+
+function readSheetObjects_(sheet) {
+  if (!sheet) return [];
+  var lastRow = sheet.getLastRow();
+  var lastCol = sheet.getLastColumn();
+  if (lastRow < 2 || lastCol < 1) return [];
+
+  var values = sheet.getRange(1, 1, lastRow, lastCol).getValues();
+  var headers = values[0].map(function(h) { return String(h || "").trim(); });
+  var rows = [];
+
+  for (var i = 1; i < values.length; i++) {
+    var obj = {};
+    for (var j = 0; j < headers.length; j++) {
+      obj[headers[j]] = values[i][j];
+    }
+    rows.push(obj);
+  }
+  return rows;
+}
+
 ```
 
 ### 2. Connect to `onFormSubmit`
